@@ -7,6 +7,7 @@ import androidx.work.*
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.net.URL
 import java.util.concurrent.TimeUnit
 
 object Sync {
@@ -17,6 +18,16 @@ object Sync {
     fun schedule(c: Context) {
         val r = PeriodicWorkRequestBuilder<SyncWorker>(1, TimeUnit.HOURS).setConstraints(wifi).build()
         WorkManager.getInstance(c).enqueueUniquePeriodicWork("sync", ExistingPeriodicWorkPolicy.KEEP, r)
+    }
+
+    fun cover(c: Context, id: String) = File(c.filesDir, "covers/$id.jpg")
+
+    private fun fetchCover(c: Context, id: String) {
+        val f = cover(c, id)
+        if (f.exists()) return
+        f.parentFile?.mkdirs()
+        try { URL("https://i.ytimg.com/vi/$id/hqdefault.jpg").openStream().use { i -> f.outputStream().use { i.copyTo(it) } } }
+        catch (_: Exception) { f.delete() }
     }
 
     fun run(c: Context, log: (String) -> Unit): Int {
@@ -36,6 +47,8 @@ object Sync {
         var n = 0
         val todo = ids.filter { it !in done }
         log("Playlistte ${ids.size} şarkı, ${todo.size} yeni")
+        log("Kapaklar kontrol ediliyor")
+        ids.forEach { fetchCover(c, it) }
         for (id in todo) {
             try {
                 log("İniyor (${n + 1}/${todo.size}): $id")
