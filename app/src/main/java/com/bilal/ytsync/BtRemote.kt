@@ -69,8 +69,11 @@ object BtRemote {
     private val _serverStatus = MutableStateFlow("Kapalı")
     val serverStatus = _serverStatus.asStateFlow()
 
-    private val _localQueue = MutableStateFlow<List<Int>>(emptyList())
-    val localQueue = _localQueue.asStateFlow()
+    private val _localState = MutableStateFlow(RemoteState())
+    val localState = _localState.asStateFlow()
+
+    @Volatile
+    private var shuffleEnabled = false
 
     private var appContext: Context? = null
     private var player: ExoPlayer? = null
@@ -142,8 +145,9 @@ object BtRemote {
         appContext = c.applicationContext
         player?.removeListener(playerListener)
         player = p
+        p.shuffleModeEnabled = false
         p.addListener(playerListener)
-        _localQueue.value = getUpcomingQueue(p)
+        broadcastState()
         if (Sync.prefs(c).getBoolean("bt_server", false) && hasBtPermission(c)) {
             startServer(c)
         }
@@ -272,41 +276,88 @@ object BtRemote {
     fun getUpcomingQueue(p: Player): List<Int> {
         val count = p.mediaItemCount
         if (count <= 1) return emptyList()
-        val cur = p.currentMediaItemIndex
-        val tl = p.currentTimeline
-        if (tl.isEmpty || cur !in 0 until count) return emptyList()
-        val res = ArrayList<Int>(count - 1)
-        var idx = cur
-        for (step in 0 until count - 1) {
-            idx = tl.getNextWindowIndex(idx, Player.REPEAT_MODE_OFF, p.shuffleModeEnabled)
-            if (idx == C.INDEX_UNSET || idx == cur || idx in res) break
-            res.add(idx)
+        val curExo = p.currentMediaItemIndex
+        if (curExo !in 0 until count) return emptyList()
+        val res = ArrayList<Int>(count - curExo - 1)
+        for (i in (curExo + 1) until count) {
+            p.getMediaItemAt(i).mediaId.toIntOrNull()?.let { res.add(it) }
         }
         return res
     }
 
-    fun moveQueueItem(p: ExoPlayer, fromQueuePos: Int, toQueuePos: Int) {
-        val queue = getUpcomingQueue(p)
-        if (fromQueuePos !in queue.indices || toQueuePos !in queue.indices || fromQueuePos == toQueuePos) return
-        if (!p.shuffleModeEnabled) {
-            p.moveMediaItem(queue[fromQueuePos], queue[toQueuePos])
-        } else {
-            val cur = p.currentMediaItemIndex
+    fun playLocalIndex(c: Context, index: Int) {
+        val files = loadAudioFiles(c)
+        if (index !in files.indices) return
+        main.post {
+            val p = player ?: return@post
+            p.shuffleModeEnabled = false
+            if (p.mediaItemCount != files.size) {
+                val items = files.mapIndexed { idx, f ->
+                    MediaItem.Builder().setMediaId(idx.toString()).setUri(f.uri)
+                        .setMediaMetadata(MediaMetadata.Builder().setTitle(songTitle(f)).build())
+                        .build()
+                }
+                if (shuffleEnabled) {
+                    val rest = items.filterIndexed { i, _ -> i != index }.shuffled()
+                    p.setMediaItems(listOf(items[index]) + rest, 0, 0L)
+                } else {
+                    p.setMediaItems(items, index, 0L)
+                }
+            } else {
+                var targetExo = -1
+                for (i in 0 until p.mediaItemCount) {
+                    if (p.getMediaItemAt(i).mediaId == index.toString()) {
+                        targetExo = i
+                        break
+                    }
+                }
+                if (targetExo >= 0) p.seekTo(targetExo, 0L)
+                else {
+                    val items = files.mapIndexed { idx, f ->
+                        MediaItem.Builder().setMediaId(idx.toString()).setUri(f.uri)
+                            .setMediaMetadata(MediaMetadata.Builder().setTitle(songTitle(f)).build())
+                            .build()
+                    }
+                    p.setMediaItems(items, index, 0L)
+                }
+            }
+            p.prepare()
+            p.play()
+            broadcastState()
+        }
+    }
+
+    fun toggleLocalShuffle() {
+        main.post {
+            val p = player ?: return@post
+            shuffleEnabled = !shuffleEnabled
+            p.shuffleModeEnabled = false
             val count = p.mediaItemCount
-            val after = queue.toMutableList()
-            val moved = after.removeAt(fromQueuePos)
-            after.add(toQueuePos, moved)
-            val before = (0 until count).filter { it != cur && it !in after }
-            val fullOrder = (before + cur + after).toIntArray()
-            p.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(fullOrder, System.currentTimeMillis()))
+            if (count > 1) {
+                val curExo = p.currentMediaItemIndex.coerceAtLeast(0)
+                if (curExo > 0) p.moveMediaItem(curExo, 0)
+                val rest = (1 until count).map { p.getMediaItemAt(it) }
+                val nextItems = if (shuffleEnabled) rest.shuffled()
+                else rest.sortedBy { it.mediaId.toIntOrNull() ?: 0 }
+                p.removeMediaItems(1, count)
+                p.addMediaItems(nextItems)
+            }
+            broadcastState()
         }
     }
 
     fun moveLocalQueueItem(fromQueuePos: Int, toQueuePos: Int) {
         main.post {
-            player?.let {
-                moveQueueItem(it, fromQueuePos, toQueuePos)
-                _localQueue.value = getUpcomingQueue(it)
+            val p = player ?: return@post
+            val curExo = p.currentMediaItemIndex
+            if (curExo < 0) return@post
+            val fromExo = curExo + 1 + fromQueuePos
+            val toExo = curExo + 1 + toQueuePos
+            if (fromExo in (curExo + 1) until p.mediaItemCount &&
+                toExo in (curExo + 1) until p.mediaItemCount &&
+                fromExo != toExo
+            ) {
+                p.moveMediaItem(fromExo, toExo)
                 broadcastState()
             }
         }
@@ -317,17 +368,31 @@ object BtRemote {
         val c = appContext ?: return
         main.post {
             val queue = getUpcomingQueue(p)
-            _localQueue.value = queue
-            val sock = serverClientSocket ?: return@post
-            val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val vol = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
-            val maxVol = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
-            val cur = if (p.mediaItemCount > 0) p.currentMediaItemIndex else -1
+            val cur = if (p.mediaItemCount > 0) (p.currentMediaItem?.mediaId?.toIntOrNull() ?: p.currentMediaItemIndex) else -1
             val playing = p.isPlaying
             val pos = p.currentPosition.coerceAtLeast(0L)
             val dur = p.duration.coerceAtLeast(0L)
-            val shuffle = p.shuffleModeEnabled
+            val shuffle = shuffleEnabled
             val repeat = p.repeatMode
+            val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val vol = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+            val maxVol = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+
+            _localState.value = RemoteState(
+                cur = cur,
+                playing = playing,
+                pos = pos,
+                dur = dur,
+                shuffle = shuffle,
+                repeat = repeat,
+                syncing = serverSyncing,
+                log = serverLog,
+                vol = vol,
+                maxVol = maxVol,
+                queue = queue
+            )
+
+            val sock = serverClientSocket ?: return@post
             scope.launch {
                 val qArr = JSONArray()
                 queue.forEach { qArr.put(it) }
@@ -356,25 +421,7 @@ object BtRemote {
         when (cmd) {
             "play_index" -> {
                 val index = json.optInt("index", -1)
-                if (index < 0) return
-                val files = loadAudioFiles(c)
-                if (index >= files.size) return
-                main.post {
-                    val p = player ?: return@post
-                    if (p.mediaItemCount != files.size) {
-                        val items = files.map { f ->
-                            MediaItem.Builder().setUri(f.uri)
-                                .setMediaMetadata(MediaMetadata.Builder().setTitle(songTitle(f)).build())
-                                .build()
-                        }
-                        p.setMediaItems(items, index, 0L)
-                    } else {
-                        p.seekTo(index, 0L)
-                    }
-                    p.prepare()
-                    p.play()
-                    broadcastState()
-                }
+                if (index >= 0) playLocalIndex(c, index)
             }
             "toggle" -> main.post {
                 player?.let { if (it.isPlaying) it.pause() else it.play() }
@@ -387,21 +434,14 @@ object BtRemote {
                 val pos = json.optLong("pos", 0L)
                 main.post { player?.seekTo(pos) }
             }
-            "shuffle" -> main.post {
-                player?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled }
-            }
+            "shuffle" -> toggleLocalShuffle()
             "repeat" -> main.post {
                 player?.let { it.repeatMode = when (it.repeatMode) { 0 -> 2; 2 -> 1; else -> 0 } }
             }
             "move_queue" -> {
                 val from = json.optInt("from", -1)
                 val to = json.optInt("to", -1)
-                main.post {
-                    player?.let {
-                        moveQueueItem(it, from, to)
-                        broadcastState()
-                    }
-                }
+                moveLocalQueueItem(from, to)
             }
             "set_vol" -> {
                 val vol = json.optInt("vol", -1)

@@ -35,6 +35,7 @@ object Sync {
         val url = p.getString("url", "") ?: ""
         val tree = p.getString("tree", null)
         if (url.isBlank() || tree == null) { log("Önce playlist linki ve klasör seç"); return 0 }
+        p.edit().putString("url", url).commit()
         val yt = YoutubeDL.getInstance()
         yt.init(c)
         try { yt.updateYoutubeDL(c, YoutubeDL.UpdateChannel.STABLE) } catch (_: Exception) {}

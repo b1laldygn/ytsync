@@ -165,7 +165,7 @@ fun Screen() {
     val btError by BtRemote.clientError.collectAsState()
     val btSongs by BtRemote.remoteSongs.collectAsState()
     val btState by BtRemote.remoteState.collectAsState()
-    val localQueue by BtRemote.localQueue.collectAsState()
+    val localState by BtRemote.localState.collectAsState()
     var hasBtPerm by remember { mutableStateOf(BtRemote.hasBtPermission(c)) }
     var paired by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
 
@@ -221,7 +221,7 @@ fun Screen() {
         if (u != null) {
             c.contentResolver.takePersistableUriPermission(
                 u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            tree = u.toString(); p.edit().putString("tree", tree).apply()
+            tree = u.toString(); p.edit().putString("tree", tree).commit()
         }
     }
     LaunchedEffect(tree) { load() }
@@ -232,14 +232,14 @@ fun Screen() {
         if (btConnected) btSongs
         else files.mapIndexed { idx, f -> RemoteSong(idx, idOf(f), title(f)) }
     }
-    val effCur = if (btConnected) btState.cur else cur
+    val effCur = if (btConnected) btState.cur else (if (localState.cur >= 0) localState.cur else cur)
     val effPlaying = if (btConnected) btState.playing else playing
     val effPos = if (btConnected) btState.pos else pos
     val effDur = if (btConnected) btState.dur else dur
-    val effShuffle = if (btConnected) btState.shuffle else shuffle
+    val effShuffle = if (btConnected) btState.shuffle else localState.shuffle
     val effRepeat = if (btConnected) btState.repeat else repeat
     val effSyncing = if (btConnected) btState.syncing else syncing
-    val effQueue = if (btConnected) btState.queue else localQueue
+    val effQueue = if (btConnected) btState.queue else localState.queue
     val nowSong = effSongs.getOrNull(effCur)
 
     fun togglePlay() {
@@ -261,7 +261,7 @@ fun Screen() {
     }
     fun toggleShuffle() {
         if (btConnected) BtRemote.sendCommand("shuffle")
-        else player?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled }
+        else BtRemote.toggleLocalShuffle()
     }
     fun cycleRepeat() {
         if (btConnected) BtRemote.sendCommand("repeat")
@@ -271,15 +271,7 @@ fun Screen() {
         if (btConnected) {
             BtRemote.sendCommand("play_index") { put("index", index) }
         } else {
-            player?.apply {
-                if (mediaItemCount != files.size) {
-                    setMediaItems(files.map { x -> MediaItem.Builder().setUri(x.uri)
-                        .setMediaMetadata(MediaMetadata.Builder().setTitle(title(x)).build()).build() }, index, 0)
-                } else {
-                    seekTo(index, 0)
-                }
-                prepare(); play()
-            }
+            BtRemote.playLocalIndex(c, index)
             cur = index
         }
     }
@@ -452,7 +444,7 @@ fun Screen() {
                     }
                     Surface(color = Card, shape = RoundedCornerShape(20.dp)) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(url, { url = it; p.edit().putString("url", it).apply() },
+                            OutlinedTextField(url, { url = it; p.edit().putString("url", it).commit() },
                                 label = { Text("Playlist linki") }, singleLine = true,
                                 leadingIcon = { Icon(Icons.Rounded.Link, null) },
                                 shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
@@ -657,12 +649,12 @@ fun Screen() {
                             modifier = Modifier.heightIn(max = 380.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            itemsIndexed(effQueue) { qPos, mediaIdx ->
+                            itemsIndexed(effQueue, key = { qPos, mediaIdx -> "${qPos}_$mediaIdx" }) { qPos, mediaIdx ->
                                 val s = effSongs.getOrNull(mediaIdx) ?: return@itemsIndexed
                                 Row(
                                     Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                                         .background(Card)
-                                        .clickable { playAt(mediaIdx) }
+                                        .clickable { playAt(mediaIdx); showQueue = false }
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
