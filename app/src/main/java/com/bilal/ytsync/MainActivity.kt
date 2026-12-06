@@ -24,6 +24,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -149,6 +150,7 @@ fun Screen() {
     var settings by remember { mutableStateOf(false) }
     var full by remember { mutableStateOf(false) }
     var showBt by remember { mutableStateOf(false) }
+    var showQueue by remember { mutableStateOf(false) }
     var accent by remember { mutableStateOf(Mauve) }
     val accentA by animateColorAsState(accent, tween(600), label = "accent")
 
@@ -161,6 +163,7 @@ fun Screen() {
     val btError by BtRemote.clientError.collectAsState()
     val btSongs by BtRemote.remoteSongs.collectAsState()
     val btState by BtRemote.remoteState.collectAsState()
+    val localQueue by BtRemote.localQueue.collectAsState()
     var hasBtPerm by remember { mutableStateOf(BtRemote.hasBtPermission(c)) }
     var paired by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
 
@@ -234,6 +237,7 @@ fun Screen() {
     val effShuffle = if (btConnected) btState.shuffle else shuffle
     val effRepeat = if (btConnected) btState.repeat else repeat
     val effSyncing = if (btConnected) btState.syncing else syncing
+    val effQueue = if (btConnected) btState.queue else localQueue
     val nowSong = effSongs.getOrNull(effCur)
 
     fun togglePlay() {
@@ -266,12 +270,20 @@ fun Screen() {
             BtRemote.sendCommand("play_index") { put("index", index) }
         } else {
             player?.apply {
-                setMediaItems(files.map { x -> MediaItem.Builder().setUri(x.uri)
-                    .setMediaMetadata(MediaMetadata.Builder().setTitle(title(x)).build()).build() }, index, 0)
+                if (mediaItemCount != files.size) {
+                    setMediaItems(files.map { x -> MediaItem.Builder().setUri(x.uri)
+                        .setMediaMetadata(MediaMetadata.Builder().setTitle(title(x)).build()).build() }, index, 0)
+                } else {
+                    seekTo(index, 0)
+                }
                 prepare(); play()
             }
             cur = index
         }
+    }
+    fun moveQueue(from: Int, to: Int) {
+        if (btConnected) BtRemote.sendCommand("move_queue") { put("from", from); put("to", to) }
+        else BtRemote.moveLocalQueueItem(from, to)
     }
 
     Box(Modifier.fillMaxSize().background(Base)) {
@@ -329,6 +341,7 @@ fun Screen() {
                             Icon(if (effPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(30.dp), tint = accentA)
                         }
                         IconButton({ nextTrack() }) { Icon(Icons.Rounded.SkipNext, null) }
+                        IconButton({ showQueue = true }) { Icon(Icons.Rounded.QueueMusic, null, tint = Sub) }
                     }
                     LinearProgressIndicator(
                         progress = { if (effDur > 0) effPos.toFloat() / effDur else 0f },
@@ -443,72 +456,162 @@ fun Screen() {
             var dragVal by remember { mutableFloatStateOf(0f) }
             var volDragging by remember { mutableStateOf(false) }
             var volVal by remember { mutableFloatStateOf(btState.vol.toFloat()) }
+            var lastSentVol by remember { mutableIntStateOf(btState.vol) }
             val coverScale by animateFloatAsState(if (effPlaying) 1f else 0.92f, spring(stiffness = Spring.StiffnessLow), label = "coverScale")
 
-            Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(accentA.copy(alpha = 0.45f), Base, Mantle)))
-                .padding(24.dp), verticalArrangement = Arrangement.SpaceBetween) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton({ full = false }) { Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(32.dp)) }
-                    Spacer(Modifier.weight(1f))
-                    Text(if (btConnected) "Tablette çalıyor" else "Şimdi çalıyor", color = Sub, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.weight(1f))
-                    Spacer(Modifier.width(48.dp))
-                }
-                Cover(
-                    nowSong?.id,
-                    Modifier.fillMaxWidth().aspectRatio(1f).scale(coverScale).shadow(24.dp, RoundedCornerShape(28.dp)),
-                    radius = 28.dp
-                )
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(nowSong?.title ?: "", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.width(12.dp))
-                        Bars(effPlaying, accentA)
+            Surface(
+                color = Base,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
+            ) {
+                Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(accentA.copy(alpha = 0.45f), Base, Mantle)))
+                    .padding(24.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton({ full = false }) { Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(32.dp)) }
+                        Spacer(Modifier.weight(1f))
+                        Text(if (btConnected) "Tablette çalıyor" else "Şimdi çalıyor", color = Sub, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.weight(1f))
+                        IconButton({ showQueue = true }) { Icon(Icons.Rounded.QueueMusic, null, Modifier.size(26.dp)) }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    val sliderVal = if (dragging) dragVal else (if (effDur > 0) effPos.toFloat() / effDur else 0f)
-                    Slider(
-                        value = sliderVal.coerceIn(0f, 1f),
-                        onValueChange = { dragging = true; dragVal = it },
-                        onValueChangeFinished = { seekToPos(dragVal); dragging = false },
-                        colors = SliderDefaults.colors(thumbColor = accentA, activeTrackColor = accentA, inactiveTrackColor = Card)
+                    Cover(
+                        nowSong?.id,
+                        Modifier.fillMaxWidth().aspectRatio(1f).scale(coverScale).shadow(24.dp, RoundedCornerShape(28.dp)),
+                        radius = 28.dp
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(fmt(if (dragging) (dragVal * effDur).toLong() else effPos), color = Sub, fontSize = 12.sp)
-                        Text(fmt(effDur), color = Sub, fontSize = 12.sp)
-                    }
-                    if (btConnected && btState.maxVol > 0) {
-                        Spacer(Modifier.height(8.dp))
+                    Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.VolumeUp, null, tint = Sub, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Slider(
-                                value = if (volDragging) volVal else btState.vol.toFloat().coerceIn(0f, btState.maxVol.toFloat()),
-                                onValueChange = { volDragging = true; volVal = it },
-                                onValueChangeFinished = {
-                                    BtRemote.sendCommand("set_vol") { put("vol", volVal.toInt()) }
-                                    volDragging = false
-                                },
-                                valueRange = 0f..btState.maxVol.toFloat(),
-                                modifier = Modifier.weight(1f),
-                                colors = SliderDefaults.colors(thumbColor = accentA, activeTrackColor = accentA, inactiveTrackColor = Card)
-                            )
+                            Text(nowSong?.title ?: "", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.width(12.dp))
+                            Bars(effPlaying, accentA)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        val sliderVal = if (dragging) dragVal else (if (effDur > 0) effPos.toFloat() / effDur else 0f)
+                        Slider(
+                            value = sliderVal.coerceIn(0f, 1f),
+                            onValueChange = { dragging = true; dragVal = it },
+                            onValueChangeFinished = { seekToPos(dragVal); dragging = false },
+                            colors = SliderDefaults.colors(thumbColor = accentA, activeTrackColor = accentA, inactiveTrackColor = Card)
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(fmt(if (dragging) (dragVal * effDur).toLong() else effPos), color = Sub, fontSize = 12.sp)
+                            Text(fmt(effDur), color = Sub, fontSize = 12.sp)
+                        }
+                        if (btConnected && btState.maxVol > 0) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.VolumeUp, null, tint = Sub, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Slider(
+                                    value = (if (volDragging) volVal else btState.vol.toFloat()).coerceIn(0f, btState.maxVol.toFloat()),
+                                    onValueChange = {
+                                        volDragging = true
+                                        volVal = it
+                                        val iv = it.toInt().coerceIn(0, btState.maxVol)
+                                        if (iv != lastSentVol) {
+                                            lastSentVol = iv
+                                            BtRemote.sendCommand("set_vol") { put("vol", iv) }
+                                        }
+                                    },
+                                    onValueChangeFinished = { volDragging = false },
+                                    valueRange = 0f..btState.maxVol.toFloat(),
+                                    modifier = Modifier.weight(1f),
+                                    colors = SliderDefaults.colors(thumbColor = accentA, activeTrackColor = accentA, inactiveTrackColor = Card)
+                                )
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically) {
+                        IconButton({ toggleShuffle() }) {
+                            Icon(Icons.Rounded.Shuffle, null, tint = if (effShuffle) accentA else Sub)
+                        }
+                        IconButton({ prevTrack() }) { Icon(Icons.Rounded.SkipPrevious, null, Modifier.size(36.dp)) }
+                        FilledIconButton({ togglePlay() }, Modifier.size(72.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentA, contentColor = Base)) {
+                            Icon(if (effPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(40.dp))
+                        }
+                        IconButton({ nextTrack() }) { Icon(Icons.Rounded.SkipNext, null, Modifier.size(36.dp)) }
+                        IconButton({ cycleRepeat() }) {
+                            Icon(if (effRepeat == 1) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, null, tint = if (effRepeat != 0) accentA else Sub)
                         }
                     }
                 }
-                Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically) {
-                    IconButton({ toggleShuffle() }) {
-                        Icon(Icons.Rounded.Shuffle, null, tint = if (effShuffle) accentA else Sub)
+            }
+        }
+        if (showQueue) {
+            ModalBottomSheet(onDismissRequest = { showQueue = false }, containerColor = Base) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Sıradaki Şarkılar", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        if (effShuffle) {
+                            Surface(color = accentA.copy(alpha = 0.16f), shape = RoundedCornerShape(50)) {
+                                Text("Karışık", color = accentA, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                            }
+                        }
                     }
-                    IconButton({ prevTrack() }) { Icon(Icons.Rounded.SkipPrevious, null, Modifier.size(36.dp)) }
-                    FilledIconButton({ togglePlay() }, Modifier.size(72.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentA, contentColor = Base)) {
-                        Icon(if (effPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(40.dp))
+                    nowSong?.let { curSong ->
+                        Surface(color = accentA.copy(alpha = 0.14f), shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.border(1.dp, accentA.copy(alpha = 0.3f), RoundedCornerShape(16.dp))) {
+                            Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Cover(curSong.id, Modifier.size(44.dp), radius = 10.dp)
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Şimdi çalıyor", color = accentA, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(curSong.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                                }
+                                Bars(effPlaying, accentA)
+                            }
+                        }
                     }
-                    IconButton({ nextTrack() }) { Icon(Icons.Rounded.SkipNext, null, Modifier.size(36.dp)) }
-                    IconButton({ cycleRepeat() }) {
-                        Icon(if (effRepeat == 1) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, null, tint = if (effRepeat != 0) accentA else Sub)
+                    if (effQueue.isEmpty()) {
+                        Text("Sırada başka şarkı yok.", color = Sub, fontSize = 14.sp, modifier = Modifier.padding(vertical = 16.dp))
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 380.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(effQueue) { qPos, mediaIdx ->
+                                val s = effSongs.getOrNull(mediaIdx) ?: return@itemsIndexed
+                                Row(
+                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                                        .background(Card)
+                                        .clickable { playAt(mediaIdx) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("${qPos + 1}", color = Sub, fontSize = 12.sp, modifier = Modifier.width(24.dp))
+                                    Cover(s.id, Modifier.size(40.dp), radius = 8.dp)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(s.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                    IconButton(
+                                        onClick = { moveQueue(qPos, 0) },
+                                        enabled = qPos > 0,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.VerticalAlignTop, null, Modifier.size(18.dp),
+                                            tint = if (qPos > 0) accentA else Sub.copy(alpha = 0.3f))
+                                    }
+                                    IconButton(
+                                        onClick = { moveQueue(qPos, qPos - 1) },
+                                        enabled = qPos > 0,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.KeyboardArrowUp, null, Modifier.size(20.dp),
+                                            tint = if (qPos > 0) Txt else Sub.copy(alpha = 0.3f))
+                                    }
+                                    IconButton(
+                                        onClick = { moveQueue(qPos, qPos + 1) },
+                                        enabled = qPos < effQueue.lastIndex,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(20.dp),
+                                            tint = if (qPos < effQueue.lastIndex) Txt else Sub.copy(alpha = 0.3f))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

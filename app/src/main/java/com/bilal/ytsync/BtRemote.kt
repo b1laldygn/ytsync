@@ -16,10 +16,12 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ShuffleOrder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,7 +50,8 @@ data class RemoteState(
     val syncing: Boolean = false,
     val log: String = "",
     val vol: Int = 0,
-    val maxVol: Int = 15
+    val maxVol: Int = 15,
+    val queue: List<Int> = emptyList()
 )
 
 @SuppressLint("MissingPermission")
@@ -65,6 +68,9 @@ object BtRemote {
 
     private val _serverStatus = MutableStateFlow("Kapalı")
     val serverStatus = _serverStatus.asStateFlow()
+
+    private val _localQueue = MutableStateFlow<List<Int>>(emptyList())
+    val localQueue = _localQueue.asStateFlow()
 
     private var appContext: Context? = null
     private var player: ExoPlayer? = null
@@ -129,6 +135,7 @@ object BtRemote {
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = broadcastState()
         override fun onRepeatModeChanged(repeatMode: Int) = broadcastState()
         override fun onPlaybackStateChanged(playbackState: Int) = broadcastState()
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) = broadcastState()
     }
 
     fun attachPlayer(c: Context, p: ExoPlayer) {
@@ -136,6 +143,7 @@ object BtRemote {
         player?.removeListener(playerListener)
         player = p
         p.addListener(playerListener)
+        _localQueue.value = getUpcomingQueue(p)
         if (Sync.prefs(c).getBoolean("bt_server", false) && hasBtPermission(c)) {
             startServer(c)
         }
@@ -261,11 +269,56 @@ object BtRemote {
         writeJsonLine(sock, serverWriteLock, msg)
     }
 
+    fun getUpcomingQueue(p: Player): List<Int> {
+        val count = p.mediaItemCount
+        if (count <= 1) return emptyList()
+        val cur = p.currentMediaItemIndex
+        val tl = p.currentTimeline
+        if (tl.isEmpty || cur !in 0 until count) return emptyList()
+        val res = ArrayList<Int>(count - 1)
+        var idx = cur
+        for (step in 0 until count - 1) {
+            idx = tl.getNextWindowIndex(idx, Player.REPEAT_MODE_OFF, p.shuffleModeEnabled)
+            if (idx == C.INDEX_UNSET || idx == cur || idx in res) break
+            res.add(idx)
+        }
+        return res
+    }
+
+    fun moveQueueItem(p: ExoPlayer, fromQueuePos: Int, toQueuePos: Int) {
+        val queue = getUpcomingQueue(p)
+        if (fromQueuePos !in queue.indices || toQueuePos !in queue.indices || fromQueuePos == toQueuePos) return
+        if (!p.shuffleModeEnabled) {
+            p.moveMediaItem(queue[fromQueuePos], queue[toQueuePos])
+        } else {
+            val cur = p.currentMediaItemIndex
+            val count = p.mediaItemCount
+            val after = queue.toMutableList()
+            val moved = after.removeAt(fromQueuePos)
+            after.add(toQueuePos, moved)
+            val before = (0 until count).filter { it != cur && it !in after }
+            val fullOrder = (before + cur + after).toIntArray()
+            p.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(fullOrder, System.currentTimeMillis()))
+        }
+    }
+
+    fun moveLocalQueueItem(fromQueuePos: Int, toQueuePos: Int) {
+        main.post {
+            player?.let {
+                moveQueueItem(it, fromQueuePos, toQueuePos)
+                _localQueue.value = getUpcomingQueue(it)
+                broadcastState()
+            }
+        }
+    }
+
     private fun broadcastState() {
-        val sock = serverClientSocket ?: return
         val p = player ?: return
         val c = appContext ?: return
         main.post {
+            val queue = getUpcomingQueue(p)
+            _localQueue.value = queue
+            val sock = serverClientSocket ?: return@post
             val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             val vol = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
             val maxVol = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
@@ -276,6 +329,8 @@ object BtRemote {
             val shuffle = p.shuffleModeEnabled
             val repeat = p.repeatMode
             scope.launch {
+                val qArr = JSONArray()
+                queue.forEach { qArr.put(it) }
                 val msg = JSONObject().apply {
                     put("type", "state")
                     put("cur", cur)
@@ -288,6 +343,7 @@ object BtRemote {
                     put("log", serverLog)
                     put("vol", vol)
                     put("maxVol", maxVol)
+                    put("queue", qArr)
                 }
                 writeJsonLine(sock, serverWriteLock, msg)
             }
@@ -336,6 +392,16 @@ object BtRemote {
             }
             "repeat" -> main.post {
                 player?.let { it.repeatMode = when (it.repeatMode) { 0 -> 2; 2 -> 1; else -> 0 } }
+            }
+            "move_queue" -> {
+                val from = json.optInt("from", -1)
+                val to = json.optInt("to", -1)
+                main.post {
+                    player?.let {
+                        moveQueueItem(it, from, to)
+                        broadcastState()
+                    }
+                }
             }
             "set_vol" -> {
                 val vol = json.optInt("vol", -1)
@@ -454,6 +520,10 @@ object BtRemote {
                 _remoteSongs.value = list
             }
             "state" -> {
+                val qArr = json.optJSONArray("queue")
+                val qList = if (qArr != null) {
+                    List(qArr.length()) { idx -> qArr.optInt(idx) }
+                } else emptyList()
                 _remoteState.value = RemoteState(
                     cur = json.optInt("cur", -1),
                     playing = json.optBoolean("playing", false),
@@ -464,7 +534,8 @@ object BtRemote {
                     syncing = json.optBoolean("syncing", false),
                     log = json.optString("log", ""),
                     vol = json.optInt("vol", 0),
-                    maxVol = json.optInt("maxVol", 15)
+                    maxVol = json.optInt("maxVol", 15),
+                    queue = qList
                 )
             }
         }
