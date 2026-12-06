@@ -8,7 +8,7 @@ android {
     compileSdk = 34
     defaultConfig {
         applicationId = "com.bilal.ytsync"
-        minSdk = 24; targetSdk = 34; versionCode = 4; versionName = "1.3"
+        minSdk = 24; targetSdk = 34; versionCode = 5; versionName = "1.4"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     buildFeatures { compose = true }
