@@ -22,7 +22,7 @@ object Sync {
 
     fun cover(c: Context, id: String) = File(c.filesDir, "covers/$id.jpg")
 
-    private fun fetchCover(c: Context, id: String) {
+    fun fetchCover(c: Context, id: String) {
         val f = cover(c, id)
         if (f.exists()) return
         f.parentFile?.mkdirs()

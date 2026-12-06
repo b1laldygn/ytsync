@@ -18,16 +18,18 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .build()
         session = MediaSession.Builder(this, player).build()
+        BtRemote.attachPlayer(this, player)
     }
 
     override fun onGetSession(info: MediaSession.ControllerInfo) = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val p = session?.player
-        if (p == null || !p.playWhenReady || p.mediaItemCount == 0) stopSelf()
+        if (!BtRemote.serverEnabled.value && (p == null || !p.playWhenReady || p.mediaItemCount == 0)) stopSelf()
     }
 
     override fun onDestroy() {
+        BtRemote.detachPlayer()
         session?.run { player.release(); release() }
         session = null
         super.onDestroy()

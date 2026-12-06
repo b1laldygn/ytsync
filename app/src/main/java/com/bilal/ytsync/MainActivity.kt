@@ -1,6 +1,8 @@
 package com.bilal.ytsync
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
 import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
@@ -67,7 +69,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(s)
         window.statusBarColor = 0xFF181825.toInt()
         window.navigationBarColor = 0xFF181825.toInt()
-        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.BLUETOOTH_CONNECT), 1)
+        } else if (Build.VERSION.SDK_INT >= 31) {
+            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
+        }
         Sync.schedule(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
@@ -86,7 +92,11 @@ fun Cover(id: String?, modifier: Modifier, radius: Dp = 12.dp, onColor: (Color) 
     val c = LocalContext.current
     val bmp by produceState<Bitmap?>(null, id) {
         value = withContext(Dispatchers.IO) {
-            id?.let { Sync.cover(c, it) }?.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+            id?.let {
+                val f = Sync.cover(c, it)
+                if (!f.exists()) Sync.fetchCover(c, it)
+                f.takeIf { file -> file.exists() }?.let { file -> BitmapFactory.decodeFile(file.path) }
+            }
         }
     }
     LaunchedEffect(bmp) {
@@ -112,6 +122,8 @@ fun Bars(active: Boolean, color: Color) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@SuppressLint("MissingPermission")
 @Composable
 fun Screen() {
     val c = LocalContext.current
@@ -132,8 +144,33 @@ fun Screen() {
     var q by remember { mutableStateOf("") }
     var settings by remember { mutableStateOf(false) }
     var full by remember { mutableStateOf(false) }
+    var showBt by remember { mutableStateOf(false) }
     var accent by remember { mutableStateOf(Mauve) }
     val accentA by animateColorAsState(accent, tween(600), label = "accent")
+
+    // Bluetooth states
+    val btServerEnabled by BtRemote.serverEnabled.collectAsState()
+    val btServerStatus by BtRemote.serverStatus.collectAsState()
+    val btConnected by BtRemote.clientConnected.collectAsState()
+    val btConnecting by BtRemote.clientConnecting.collectAsState()
+    val btDeviceName by BtRemote.connectedDeviceName.collectAsState()
+    val btError by BtRemote.clientError.collectAsState()
+    val btSongs by BtRemote.remoteSongs.collectAsState()
+    val btState by BtRemote.remoteState.collectAsState()
+    var hasBtPerm by remember { mutableStateOf(BtRemote.hasBtPermission(c)) }
+    var paired by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
+
+    val btPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        hasBtPerm = granted || BtRemote.hasBtPermission(c)
+        if (hasBtPerm) paired = BtRemote.pairedDevices(c)
+    }
+
+    LaunchedEffect(showBt, hasBtPerm) {
+        if (showBt) {
+            hasBtPerm = BtRemote.hasBtPermission(c)
+            if (hasBtPerm) paired = BtRemote.pairedDevices(c)
+        }
+    }
 
     DisposableEffect(Unit) {
         val f = MediaController.Builder(c, SessionToken(c, ComponentName(c, PlaybackService::class.java))).buildAsync()
@@ -159,8 +196,10 @@ fun Screen() {
             DocumentFile.fromTreeUri(c, Uri.parse(t))?.listFiles()
                 ?.filter { it.type?.startsWith("audio") == true }?.sortedBy { it.name }
         } ?: emptyList()
+        BtRemote.notifyLocalPlaylistChanged()
     }
     fun sync() {
+        if (btConnected) { BtRemote.sendCommand("sync"); return }
         if (syncing) return
         syncing = true
         scope.launch(Dispatchers.IO) {
@@ -179,7 +218,57 @@ fun Screen() {
     LaunchedEffect(tree) { load() }
     BackHandler(full || settings) { if (full) full = false else settings = false }
     val folder = tree?.let { DocumentFile.fromTreeUri(c, Uri.parse(it))?.name } ?: "Klasör seç"
-    val now = files.getOrNull(cur)
+
+    val effSongs = remember(btConnected, btSongs, files) {
+        if (btConnected) btSongs
+        else files.mapIndexed { idx, f -> RemoteSong(idx, idOf(f), title(f)) }
+    }
+    val effCur = if (btConnected) btState.cur else cur
+    val effPlaying = if (btConnected) btState.playing else playing
+    val effPos = if (btConnected) btState.pos else pos
+    val effDur = if (btConnected) btState.dur else dur
+    val effShuffle = if (btConnected) btState.shuffle else shuffle
+    val effRepeat = if (btConnected) btState.repeat else repeat
+    val effSyncing = if (btConnected) btState.syncing else syncing
+    val nowSong = effSongs.getOrNull(effCur)
+
+    fun togglePlay() {
+        if (btConnected) BtRemote.sendCommand("toggle")
+        else player?.let { if (playing) it.pause() else it.play() }
+    }
+    fun nextTrack() {
+        if (btConnected) BtRemote.sendCommand("next")
+        else player?.seekToNextMediaItem()
+    }
+    fun prevTrack() {
+        if (btConnected) BtRemote.sendCommand("prev")
+        else player?.seekToPreviousMediaItem()
+    }
+    fun seekToPos(fraction: Float) {
+        val target = (fraction * effDur).toLong()
+        if (btConnected) BtRemote.sendCommand("seek") { put("pos", target) }
+        else player?.seekTo(target)
+    }
+    fun toggleShuffle() {
+        if (btConnected) BtRemote.sendCommand("shuffle")
+        else player?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled }
+    }
+    fun cycleRepeat() {
+        if (btConnected) BtRemote.sendCommand("repeat")
+        else player?.let { it.repeatMode = when (it.repeatMode) { 0 -> 2; 2 -> 1; else -> 0 } }
+    }
+    fun playAt(index: Int) {
+        if (btConnected) {
+            BtRemote.sendCommand("play_index") { put("index", index) }
+        } else {
+            player?.apply {
+                setMediaItems(files.map { x -> MediaItem.Builder().setUri(x.uri)
+                    .setMediaMetadata(MediaMetadata.Builder().setTitle(title(x)).build()).build() }, index, 0)
+                prepare(); play()
+            }
+            cur = index
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Base)) {
         if (settings) {
@@ -208,19 +297,19 @@ fun Screen() {
                 }
             }
         } else Scaffold(containerColor = Base, bottomBar = {
-            if (now != null) Surface(color = Card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            if (nowSong != null) Surface(color = Card, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
                 modifier = Modifier.clickable { full = true }) {
                 Column {
-                    LinearProgressIndicator(progress = { if (dur > 0) pos.toFloat() / dur else 0f },
+                    LinearProgressIndicator(progress = { if (effDur > 0) effPos.toFloat() / effDur else 0f },
                         Modifier.fillMaxWidth(), color = accentA, trackColor = Base)
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Cover(idOf(now), Modifier.size(48.dp), onColor = { accent = it })
+                        Cover(nowSong.id, Modifier.size(48.dp), onColor = { accent = it })
                         Spacer(Modifier.width(12.dp))
-                        Text(title(now), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                        IconButton({ player?.let { if (playing) it.pause() else it.play() } }) {
-                            Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(30.dp))
+                        Text(nowSong.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                        IconButton({ togglePlay() }) {
+                            Icon(if (effPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(30.dp))
                         }
-                        IconButton({ player?.seekToNextMediaItem() }) { Icon(Icons.Rounded.SkipNext, null) }
+                        IconButton({ nextTrack() }) { Icon(Icons.Rounded.SkipNext, null) }
                     }
                 }
             }
@@ -229,76 +318,176 @@ fun Screen() {
                 Row(Modifier.padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("YT Sync", fontSize = 28.sp, fontWeight = FontWeight.Bold)
-                        Text("${files.size} şarkı", color = Sub, fontSize = 14.sp)
+                        val subtitle = when {
+                            btConnected -> "Kumanda: ${btDeviceName ?: "Tablet"} • ${effSongs.size} şarkı"
+                            btServerEnabled -> "${effSongs.size} şarkı • BT: $btServerStatus"
+                            else -> "${effSongs.size} şarkı"
+                        }
+                        Text(subtitle, color = if (btConnected) accentA else Sub, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    IconButton({ showBt = true }) {
+                        Icon(
+                            if (btConnected || btServerEnabled) Icons.Rounded.BluetoothConnected else Icons.Rounded.Bluetooth,
+                            null,
+                            tint = if (btConnected || btServerEnabled) accentA else Txt
+                        )
                     }
                     IconButton({ sync() }) {
-                        if (syncing) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.Sync, null)
+                        if (effSyncing) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.Sync, null)
                     }
                     IconButton({ settings = true }) { Icon(Icons.Rounded.Settings, null) }
                 }
                 OutlinedTextField(q, { q = it }, placeholder = { Text("Şarkı ara") }, singleLine = true,
                     leadingIcon = { Icon(Icons.Rounded.Search, null) }, shape = RoundedCornerShape(24.dp),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp))
-                val shown = files.filter { title(it).contains(q, ignoreCase = true) }
+                val shown = effSongs.filter { it.title.contains(q, ignoreCase = true) }
                 if (shown.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) {
-                    Text(if (files.isEmpty()) "Henüz şarkı yok, Ayarlar'dan eşitle" else "Sonuç yok", color = Sub)
+                    Text(
+                        if (effSongs.isEmpty()) {
+                            if (btConnected) "Tablette henüz şarkı yok" else "Henüz şarkı yok, Ayarlar'dan eşitle"
+                        } else "Sonuç yok",
+                        color = Sub
+                    )
                 } else LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    itemsIndexed(shown) { _, f ->
-                        val gi = files.indexOf(f)
-                        val on = gi == cur
+                    itemsIndexed(shown) { _, s ->
+                        val on = s.index == effCur
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                             .background(if (on) Card else Color.Transparent)
-                            .clickable {
-                                player?.apply {
-                                    setMediaItems(files.map { x -> MediaItem.Builder().setUri(x.uri)
-                                        .setMediaMetadata(MediaMetadata.Builder().setTitle(title(x)).build()).build() }, gi, 0)
-                                    prepare(); play()
-                                }
-                                cur = gi
-                            }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Cover(idOf(f), Modifier.size(48.dp))
+                            .clickable { playAt(s.index) }
+                            .padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Cover(s.id, Modifier.size(48.dp))
                             Spacer(Modifier.width(12.dp))
-                            Text(title(f), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            Text(s.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 color = if (on) accentA else Txt, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
-                            if (on) Bars(playing, accentA)
+                            if (on) Bars(effPlaying, accentA)
                         }
                     }
                 }
             }
         }
-        AnimatedVisibility(full && now != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
+        AnimatedVisibility(full && nowSong != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
             Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(accentA.copy(alpha = 0.55f), Base)))
                 .padding(24.dp), verticalArrangement = Arrangement.SpaceBetween) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     IconButton({ full = false }) { Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(32.dp)) }
-                    Spacer(Modifier.weight(1f)); Text("Şimdi çalıyor", color = Sub, fontSize = 13.sp); Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.weight(1f))
+                    Text(if (btConnected) "Tablette çalıyor" else "Şimdi çalıyor", color = Sub, fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
                     Spacer(Modifier.width(48.dp))
                 }
-                Cover(now?.let { idOf(it) }, Modifier.fillMaxWidth().aspectRatio(1f), radius = 28.dp)
+                Cover(nowSong?.id, Modifier.fillMaxWidth().aspectRatio(1f), radius = 28.dp)
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(now?.let { title(it) } ?: "", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 2)
-                        Bars(playing, accentA)
+                        Text(nowSong?.title ?: "", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+                        Bars(effPlaying, accentA)
                     }
-                    Slider(value = if (dur > 0) pos.toFloat() / dur else 0f, onValueChange = { player?.seekTo((it * dur).toLong()) },
+                    Slider(value = if (effDur > 0) effPos.toFloat() / effDur else 0f, onValueChange = { seekToPos(it) },
                         colors = SliderDefaults.colors(thumbColor = accentA, activeTrackColor = accentA, inactiveTrackColor = Card))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(fmt(pos), color = Sub, fontSize = 12.sp); Text(fmt(dur), color = Sub, fontSize = 12.sp)
+                        Text(fmt(effPos), color = Sub, fontSize = 12.sp); Text(fmt(effDur), color = Sub, fontSize = 12.sp)
+                    }
+                    if (btConnected && btState.maxVol > 0) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.VolumeUp, null, tint = Sub, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Slider(
+                                value = btState.vol.toFloat(),
+                                onValueChange = { BtRemote.sendCommand("set_vol") { put("vol", it.toInt()) } },
+                                valueRange = 0f..btState.maxVol.toFloat(),
+                                modifier = Modifier.weight(1f),
+                                colors = SliderDefaults.colors(thumbColor = accentA, activeTrackColor = accentA, inactiveTrackColor = Card)
+                            )
+                        }
                     }
                 }
                 Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically) {
-                    IconButton({ player?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } }) {
-                        Icon(Icons.Rounded.Shuffle, null, tint = if (shuffle) accentA else Sub)
+                    IconButton({ toggleShuffle() }) {
+                        Icon(Icons.Rounded.Shuffle, null, tint = if (effShuffle) accentA else Sub)
                     }
-                    IconButton({ player?.seekToPreviousMediaItem() }) { Icon(Icons.Rounded.SkipPrevious, null, Modifier.size(36.dp)) }
-                    FilledIconButton({ player?.let { if (playing) it.pause() else it.play() } }, Modifier.size(72.dp),
+                    IconButton({ prevTrack() }) { Icon(Icons.Rounded.SkipPrevious, null, Modifier.size(36.dp)) }
+                    FilledIconButton({ togglePlay() }, Modifier.size(72.dp),
                         colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentA, contentColor = Base)) {
-                        Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(40.dp))
+                        Icon(if (effPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, Modifier.size(40.dp))
                     }
-                    IconButton({ player?.seekToNextMediaItem() }) { Icon(Icons.Rounded.SkipNext, null, Modifier.size(36.dp)) }
-                    IconButton({ player?.let { it.repeatMode = when (it.repeatMode) { 0 -> 2; 2 -> 1; else -> 0 } } }) {
-                        Icon(if (repeat == 1) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, null, tint = if (repeat != 0) accentA else Sub)
+                    IconButton({ nextTrack() }) { Icon(Icons.Rounded.SkipNext, null, Modifier.size(36.dp)) }
+                    IconButton({ cycleRepeat() }) {
+                        Icon(if (effRepeat == 1) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, null, tint = if (effRepeat != 0) accentA else Sub)
+                    }
+                }
+            }
+        }
+        if (showBt) {
+            ModalBottomSheet(onDismissRequest = { showBt = false }, containerColor = Base) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text("Bluetooth Kontrol", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    if (!hasBtPerm) {
+                        Surface(color = Card, shape = RoundedCornerShape(16.dp)) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Bluetooth cihazlarını görmek ve bağlanmak için izin gerekiyor.", color = Sub, fontSize = 14.sp)
+                                Button({
+                                    if (Build.VERSION.SDK_INT >= 31) btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                                }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                                    Text("İzin Ver")
+                                }
+                            }
+                        }
+                    } else {
+                        Surface(color = Card, shape = RoundedCornerShape(16.dp)) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Tablet Modu (Sunucu)", fontWeight = FontWeight.SemiBold)
+                                        Text(btServerStatus, color = if (btServerEnabled) accentA else Sub, fontSize = 13.sp)
+                                    }
+                                    Switch(checked = btServerEnabled, onCheckedChange = {
+                                        if (it) BtRemote.startServer(c) else BtRemote.stopServer()
+                                    })
+                                }
+                                Text("Şarkıların bulunduğu tablette aç. Kulaklığın tablete bağlıyken telefondan yönetebilirsin.", color = Sub, fontSize = 12.sp)
+                            }
+                        }
+                        Surface(color = Card, shape = RoundedCornerShape(16.dp)) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Telefon Modu (Kumanda)", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    if (!btConnected) {
+                                        IconButton({ paired = BtRemote.pairedDevices(c) }, Modifier.size(32.dp)) {
+                                            Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                                if (btConnected) {
+                                    Text("Bağlı: ${btDeviceName ?: "Tablet"}", color = accentA, fontSize = 14.sp)
+                                    Button({ BtRemote.disconnect() }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                                        Text("Bağlantıyı Kes")
+                                    }
+                                } else {
+                                    if (btConnecting) {
+                                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                                        Text("Tablete bağlanılıyor...", color = Sub, fontSize = 13.sp)
+                                    }
+                                    btError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+                                    if (paired.isEmpty()) {
+                                        Text("Eşleşmiş cihaz yok. Önce Android Bluetooth ayarlarından tablet ile eşleştir.", color = Sub, fontSize = 13.sp)
+                                    } else {
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            paired.forEach { dev ->
+                                                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                                    .background(Base).clickable(enabled = !btConnecting) { BtRemote.connect(c, dev) }
+                                                    .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(Icons.Rounded.Devices, null, tint = accentA, modifier = Modifier.size(20.dp))
+                                                    Spacer(Modifier.width(10.dp))
+                                                    Text(dev.name ?: dev.address, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Icon(Icons.Rounded.ChevronRight, null, tint = Sub)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
